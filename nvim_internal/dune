@@ -3,4 +3,4 @@
  (public_name vcaml.nvim_internal)
  (libraries core msgpack)
  (preprocess
-  (pps ppx_jane)))
+  (pps ppx_jane -compare-require-explicit-locality)))

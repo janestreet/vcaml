@@ -242,6 +242,9 @@ val exec
   -> unit Deferred.Or_error.t
 
 module Private : sig
-  val vcaml_internal_group : _ Client.t -> Group.t
+  val vcaml_internal_group
+    :  ?here:Stdlib.Lexing.position
+    -> _ Client.t
+    -> Group.t Deferred.Or_error.t
 end
 [@@alert vcaml_private "This module is for internal VCaml use."]

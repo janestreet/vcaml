@@ -30,6 +30,7 @@ val create : name:string -> on_error:(Vcaml_error.t -> unit) -> Not_connected.t
 
 val connect
   :  ?time_source:Time_source.t
+  -> ?timeout:Time_ns.Span.t
   -> Not_connected.t
   -> Reader.t
   -> Writer.t
@@ -123,7 +124,8 @@ module Private : sig
     ; notify_nvim_of_error : ?here:Stdlib.Lexing.position -> Error.t -> unit Deferred.t
     ; subscription_manager : Subscription_manager.t
     ; close : unit -> unit Deferred.t
-    ; vcaml_internal_group : int Set_once.t
+    ; vcaml_internal_group_name : string
+    ; vcaml_internal_group : int Set_once.t (** Set on first use. *)
     }
 
   val eq : ('kind public, 'kind t) Type_equal.t
@@ -144,4 +146,5 @@ module Private : sig
 
   val unregister_blocking_rpc : string
   val before_sending_response_hook_for_tests : (unit -> unit Deferred.t) option ref
+  val num_shutdown_callbacks_for_tests : unit -> int Deferred.t
 end

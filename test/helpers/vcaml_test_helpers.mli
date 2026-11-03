@@ -24,6 +24,15 @@ val with_client
   -> ([ `asynchronous ] Client.t -> 'a Deferred.Or_error.t)
   -> 'a Deferred.t
 
+(** The environment variables [with_client] gives the Neovim it spawns: an isolated XDG
+    universe under [working_dir]. Use these whenever spawning Neovim by hand in a test.
+    Among other isolation benefits, they give Neovim a writable state dir; without one it
+    falls back to logging to [.nvimlog] in its working directory, within the repo. *)
+val isolated_nvim_env_vars : working_dir:string -> (string * string) list
+
+(** Where Neovim's internal log lands under [isolated_nvim_env_vars]. *)
+val isolated_nvim_log_file : working_dir:string -> string
+
 (** Shadow [print_s] to elide the test's temporary directory in the output. This is useful
     when the current working directory would appear in test output, e.g., in tests that
     display the name of the current buffer. *)
@@ -92,7 +101,8 @@ module Private : sig
   val neovim_path : string
 
   val attach_client
-    :  ?stdio_override:Reader.t * Writer.t
+    :  ?wrap_connection:(Reader.t -> Writer.t -> (Reader.t * Writer.t) Deferred.t)
+    -> ?stdio_override:Reader.t * Writer.t
     -> ?time_source:Time_source.t
     -> Client.Not_connected.t
     -> 'a Client.Connection_type.t

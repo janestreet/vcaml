@@ -22,6 +22,12 @@ let rec omit_unstable_writer_info : Sexp.t -> Sexp.t = function
 let%expect_test "Crash before sending a request results in an error" =
   Expect_test_helpers_async.within_temp_dir (fun () ->
     Dynamic.set_root Backtrace.elide true;
+    let%bind initially_registered = Private.num_shutdown_callbacks_for_tests () in
+    let print_currently_registered () =
+      let%map registered = Private.num_shutdown_callbacks_for_tests () in
+      let currently_registered = registered - initially_registered in
+      print_s [%message (currently_registered : int)]
+    in
     let%bind working_dir = Sys.getcwd () in
     let%bind client, nvim =
       let client = Client.create ~name:"test-client" ~on_error:`Raise in
@@ -36,6 +42,8 @@ let%expect_test "Crash before sending a request results in an error" =
         ~time_source:(Time_source.read_only (Time_source.create ~now:Time_ns.epoch ()))
       >>| ok_exn
     in
+    let%bind () = print_currently_registered () in
+    [%expect {| (currently_registered 1) |}];
     Process.send_signal nvim Signal.term;
     let%bind exit_or_signal = Process.wait nvim in
     print_s [%message "nvim exited" (exit_or_signal : Unix.Exit_or_signal.t)];
@@ -51,17 +59,17 @@ let%expect_test "Crash before sending a request results in an error" =
       [ {|
         (Error
          (("Failed to send Msgpack RPC message: writer is closed"
-           (Array ((Int 0) (Int 4) (String nvim_get_current_buf) (Array ()))))
+           (Array ((Int 0) (Int 2) (String nvim_get_current_buf) (Array ()))))
           (("Called from" lib/vcaml/test/semantics/test_nvim_crash.ml:LINE:COL)))) |}
       ; {|
         (Error
          (("Failed to send Msgpack RPC message: consumer left"
-           (Array ((Int 0) (Int 4) (String nvim_get_current_buf) (Array ()))))
+           (Array ((Int 0) (Int 2) (String nvim_get_current_buf) (Array ()))))
           (("Called from" lib/vcaml/test/semantics/test_nvim_crash.ml:LINE:COL)))) |}
       ; {|
         (Error
          (("Failed to send Msgpack RPC message"
-           (Array ((Int 0) (Int 4) (String nvim_get_current_buf) (Array ())))
+           (Array ((Int 0) (Int 2) (String nvim_get_current_buf) (Array ())))
            (error
             ("Writer error from inner_monitor"
              (Unix.Unix_error "Broken pipe" writev_assume_fd_is_nonblocking "")
@@ -72,6 +80,10 @@ let%expect_test "Crash before sending a request results in an error" =
     in
     if not (List.mem expected_errors error ~equal:Sexp.equal) then print_s error;
     [%expect {| |}];
+    let%bind () = Reader.close_finished (Process.stdout nvim)
+    and () = Writer.close_finished (Process.stdin nvim) in
+    let%bind () = print_currently_registered () in
+    [%expect {| (currently_registered 0) |}];
     Dynamic.set_root Backtrace.elide false;
     Client.close client)
 ;;
@@ -105,7 +117,7 @@ let%expect_test "Crash while waiting for a response results in an error" =
        (("Consumer left without responding"
          (request
           (Array
-           ((Int 0) (Int 4) (String nvim_cmd)
+           ((Int 0) (Int 2) (String nvim_cmd)
             (Array
              ((Map (((String cmd) (String quit))))
               (Map (((String output) (Bool false))))))))))
@@ -155,7 +167,7 @@ let%expect_test "Crash during an RPC does not cause failure when sending respons
        (("Consumer left without responding"
          (request
           (Array
-           ((Int 0) (Int 4) (String nvim_call_function)
+           ((Int 0) (Int 2) (String nvim_call_function)
             (Array ((String rpcrequest) (Array ((Int 1) (String anon_rpc__0)))))))))
         (("Called from" lib/vcaml/test/semantics/test_nvim_crash.ml:LINE:COL))))
       |}];
