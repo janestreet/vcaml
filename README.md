@@ -1,5 +1,4 @@
-VCaml
-=====
+# VCaml
 
 VCaml is a library for building Neovim plugins in OCaml. Here's an overview of the
 directory structure:

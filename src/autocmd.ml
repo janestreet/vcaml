@@ -179,6 +179,22 @@ module Group = struct
   let delete ~(here : [%call_pos]) client t =
     Nvim_internal.nvim_del_augroup_by_id ~id:t |> run ~here client
   ;;
+
+  (* VCaml puts the autocmds it creates on the user's behalf in this group. We create it
+     on first use so clients that never need it can skip setup and tear-down. *)
+  let vcaml_internal ~(here : [%call_pos]) client =
+    let private_client = Type_equal.(conv Client.Private.eq) client in
+    match Set_once.get private_client.vcaml_internal_group with
+    | Some group -> Deferred.Or_error.return group
+    | None ->
+      let%map.Deferred.Or_error group =
+        create ~here client private_client.vcaml_internal_group_name
+      in
+      (* [nvim_create_augroup] returns the existing group if one by this name already
+         exists, so racing callers agree on the group. *)
+      Set_once.set_if_none private_client.vcaml_internal_group group;
+      group
+  ;;
 end
 
 module Pattern_or_buffer = struct
@@ -319,10 +335,7 @@ let rec create
          for unregistering the RPC. If we did this in the other order then an RPC-based
          autocmd that runs on [BufWipeout] would fail to call the RPC since autocmds run
          in the order they are defined. *)
-      let group =
-        let client = Type_equal.(conv Client.Private.eq) client in
-        Set_once.get_exn client.vcaml_internal_group
-      in
+      let%bind group = Group.vcaml_internal ~here client in
       create
         ~here
         client
@@ -392,8 +405,5 @@ let exec
 ;;
 
 module Private = struct
-  let vcaml_internal_group client =
-    let client = Type_equal.(conv Client.Private.eq) client in
-    Set_once.get_exn client.vcaml_internal_group
-  ;;
+  let vcaml_internal_group = Group.vcaml_internal
 end

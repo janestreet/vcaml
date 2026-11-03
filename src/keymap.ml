@@ -201,20 +201,23 @@ let set_internal
         match scope with
         | `Global -> return ()
         | `Buffer_local buffer ->
-          Autocmd.create
-            ~here
-            client
-            ~description:[%string "Unregister %{name}"]
-            ~once:true
-            ~patterns_or_buffer:(Buffer buffer)
-            ~group:(Autocmd.Private.vcaml_internal_group client)
-            ~events:[ BufDelete; BufWipeout ]
-            (Viml
-               [%string
-                 {|
+          (let%bind.Deferred.Or_error group =
+             Autocmd.Private.vcaml_internal_group ~here client
+           in
+           Autocmd.create
+             ~here
+             client
+             ~description:[%string "Unregister %{name}"]
+             ~once:true
+             ~patterns_or_buffer:(Buffer buffer)
+             ~group
+             ~events:[ BufDelete; BufWipeout ]
+             (Viml
+                [%string
+                  {|
 if !empty(nvim_get_chan_info(%{channel#Int}))
   call rpcnotify(%{channel#Int}, "%{Client.Private.unregister_blocking_rpc}", "%{name}")
-endif |}])
+endif |}]))
           |> Deferred.ignore_m
       in
       (match expr with

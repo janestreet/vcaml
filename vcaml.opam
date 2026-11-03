@@ -32,7 +32,7 @@ depends: [
   "textutils"
   "angstrom"                   {>= "0.15.0"}
   "angstrom-async"             {>= "0.15.0"}
-  "bigstringaf"
+  "bigstringaf"                {= "0.10.0+ox"}
   "dune"                       {>= "3.17.0"}
   "faraday"                    {>= "0.8.1"}
   "re"                         {>= "1.8.0"}

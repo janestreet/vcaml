@@ -8,6 +8,24 @@ open Vcaml_test_helpers
    make the warning deterministic. *)
 let with_client = with_client ~warn_if_neovim_exits_early:false
 
+let%expect_test "Closed clients are no longer registered to close at shutdown" =
+  let%bind initially_registered = Private.num_shutdown_callbacks_for_tests () in
+  let print_currently_registered () =
+    let%map registered = Private.num_shutdown_callbacks_for_tests () in
+    let currently_registered = registered - initially_registered in
+    print_s [%message (currently_registered : int)]
+  in
+  let%bind () =
+    with_client (fun _client ->
+      let%bind () = print_currently_registered () in
+      [%expect {| (currently_registered 1) |}];
+      Deferred.Or_error.return ())
+  in
+  let%bind () = print_currently_registered () in
+  [%expect {| (currently_registered 0) |}];
+  return ()
+;;
+
 let%expect_test "Sending request with a closed client" =
   Dynamic.set_root Backtrace.elide true;
   let%map () =
@@ -23,7 +41,7 @@ let%expect_test "Sending request with a closed client" =
     (("Failed to send Msgpack RPC message: writer is closed"
       (Array (
         (Int    0)
-        (Int    9)
+        (Int    7)
         (String nvim_get_current_buf)
         (Array ()))))
      (("Called from" lib/vcaml/test/semantics/test_closed_client.ml:LINE:COL)))
@@ -89,7 +107,7 @@ let%expect_test "Sending response with a closed client" =
        request (
          Array (
            (Int    0)
-           (Int    8)
+           (Int    6)
            (String nvim_call_function)
            (Array (
              (String rpcrequest)
@@ -130,7 +148,7 @@ let%expect_test "Client closes inside RPC" =
        request (
          Array (
            (Int    0)
-           (Int    8)
+           (Int    6)
            (String nvim_call_function)
            (Array (
              (String rpcrequest)

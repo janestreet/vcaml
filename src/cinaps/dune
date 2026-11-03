@@ -3,4 +3,4 @@
  (public_name vcaml.cinaps)
  (libraries core nvim_internal)
  (preprocess
-  (pps ppx_jane)))
+  (pps ppx_jane -compare-require-explicit-locality)))

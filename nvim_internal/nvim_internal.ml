@@ -235,7 +235,7 @@ module Error_type = struct
     | Exception
     | Validation
     | Unknown of int
-  [@@deriving equal, sexp]
+  [@@deriving equal ~localize, sexp]
 
   let of_int = function
     | 0 -> Exception

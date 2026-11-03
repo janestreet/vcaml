@@ -110,6 +110,25 @@ let replace_line_numbers_in_log_message =
     | Some prefix -> prefix ^ ":LINE:")
 ;;
 
+let isolated_nvim_state_home ~working_dir = working_dir ^/ ".local/state"
+
+(* Not set:
+   - XDG_RUNTIME_DIR, which is used for stdpath("run")
+   - XDG_CONFIG_DIRS, which is used for stdpath("config_dirs")
+   - XDG_DATA_DIRS, which is used for stdpath("data_dirs") *)
+let isolated_nvim_env_vars ~working_dir =
+  [ "XDG_CACHE_HOME", working_dir ^/ ".cache"
+  ; "XDG_CONFIG_HOME", working_dir ^/ ".config"
+  ; "XDG_DATA_HOME", working_dir ^/ ".local/share"
+  ; "XDG_STATE_HOME", isolated_nvim_state_home ~working_dir
+  ; "NVIM_RPLUGIN_MANIFEST", "rplugin.vim"
+  ]
+;;
+
+let isolated_nvim_log_file ~working_dir =
+  isolated_nvim_state_home ~working_dir ^/ "nvim/log"
+;;
+
 let with_client
   ?(args = default_args)
   ?env
@@ -124,11 +143,7 @@ let with_client
   Expect_test_helpers_async.within_temp_dir ?links (fun () ->
     let args = required_args @ args in
     let%bind working_dir = Sys.getcwd () in
-    let xdg_cache_home = working_dir ^/ ".cache" in
-    let xdg_config_home = working_dir ^/ ".config" in
-    let xdg_data_home = working_dir ^/ ".local/share" in
-    let xdg_state_home = working_dir ^/ ".local/state" in
-    let nvim_log_file = xdg_state_home ^/ "nvim/log" in
+    let nvim_log_file = isolated_nvim_log_file ~working_dir in
     let verbose_log_file = Filename_unix.temp_file ~in_dir:working_dir "vcaml" ".log" in
     (* We set this variable in the current environment instead of just extending Neovim's
        environment so that clients that are attached with [attach_client] will also use
@@ -143,18 +158,10 @@ let with_client
         let base =
           Core_unix.Env.expand
             (`Extend
-              [ "XDG_CACHE_HOME", xdg_cache_home
-              ; "XDG_CONFIG_HOME", xdg_config_home
-              ; "XDG_DATA_HOME", xdg_data_home
-              ; "XDG_STATE_HOME", xdg_state_home
-                (*=Not set:
-                  - XDG_RUNTIME_DIR, which is used for stdpath("run")
-                  - XDG_CONFIG_DIRS, which is used for stdpath("config_dirs")
-                  - XDG_DATA_DIRS,   which is used for stdpath("data_dirs") *)
-              ; "NVIM_RPLUGIN_MANIFEST", "rplugin.vim"
-              ; ( elide_backtraces_env_var
-                , [%string.global "%{Dynamic.get Backtrace.elide#Bool}"] )
-              ])
+              (isolated_nvim_env_vars ~working_dir
+               @ [ ( elide_backtraces_env_var
+                   , [%string.global "%{Dynamic.get Backtrace.elide#Bool}"] )
+                 ]))
         in
         match env with
         | None -> base
@@ -587,14 +594,20 @@ module Private = struct
      trying to abstract away this dependency would probably be difficult and may be more
      confusing. The dependency is real - we want plugins to have support for running in
      tests with the verbose logging defined in this library. *)
-  let attach_client ?stdio_override ?time_source client connection_type =
+  let attach_client
+    ?wrap_connection:user_wrapper
+    ?stdio_override
+    ?time_source
+    client
+    connection_type
+    =
     let () =
       match Sys.getenv elide_backtraces_env_var with
       | Some "true" -> Dynamic.set_root Backtrace.elide true
       | Some "false" -> Dynamic.set_root Backtrace.elide false
       | _ -> ()
     in
-    let wrap_connection =
+    let verbose_logging_wrapper =
       match Sys.getenv verbose_env_var with
       | None -> None
       | Some logfile ->
@@ -614,6 +627,15 @@ module Private = struct
           Out_channel.output_char log '\n';
           Out_channel.close log);
         wrap_connection
+    in
+    let wrap_connection =
+      match user_wrapper, verbose_logging_wrapper with
+      | None, wrap | wrap, None -> wrap
+      | Some user_wrap, Some verbose_wrap ->
+        Some
+          (fun reader writer ->
+            let%bind reader, writer = user_wrap reader writer in
+            verbose_wrap reader writer)
     in
     Private.attach_client
       ?wrap_connection

@@ -1,7 +1,7 @@
 (library
  (name vcaml_bindings_test)
  (public_name vcaml.test.bindings)
- (libraries async core expect_test_helpers_async msgpack vcaml
+ (libraries async core expect_test_helpers_async msgpack msgpack_debug vcaml
    vcaml.test.helpers)
  (flags :standard -alert -vcaml_private)
  (inline_tests)

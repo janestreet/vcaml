@@ -81,6 +81,7 @@ module Client = struct
     ?wrap_connection
     ?stdio_override
     ?time_source
+    ?timeout
     client
     (connection_type : a Connection_type.t)
     : a Deferred.Or_error.t
@@ -91,7 +92,7 @@ module Client = struct
         | None -> return (reader, writer)
         | Some f -> f reader writer
       in
-      connect client ?time_source reader writer
+      connect client ?time_source ?timeout reader writer
     in
     match connection_type with
     | Socket socket ->
@@ -131,7 +132,7 @@ module Client = struct
          return (client, nvim))
   ;;
 
-  let attach client connection_type = attach' client connection_type
+  let attach ?timeout client connection_type = attach' ?timeout client connection_type
 
   let close client =
     let client = Type_equal.conv Private.eq client in
@@ -167,4 +168,6 @@ module Private = struct
   let before_sending_response_hook_for_tests =
     Client.Private.before_sending_response_hook_for_tests
   ;;
+
+  let num_shutdown_callbacks_for_tests = Client.Private.num_shutdown_callbacks_for_tests
 end

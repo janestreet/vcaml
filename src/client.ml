@@ -17,6 +17,39 @@ let nvim_error_event = "nvim_error_event"
 let unregister_blocking_rpc = "unregister_blocking_rpc"
 let before_sending_response_hook_for_tests = ref None
 
+module Registry : sig
+  (** To avoid leaking all clients for the duration of the process, register [close]
+      callbacks with [until] representing when the hook can be removed. *)
+  val add_shutdown_hook
+    :  callback:(unit -> unit Deferred.t)
+    -> until:unit Deferred.t
+    -> unit
+
+  val live_callbacks : unit -> int
+end = struct
+  let callbacks_at_shutdown : (unit -> unit Deferred.t) Bag.t = Bag.create ()
+
+  let register_close_at_shutdown_handler =
+    lazy
+      (Shutdown.at_shutdown (fun () ->
+         let%bind results =
+           Bag.to_list callbacks_at_shutdown
+           |> Deferred.List.map ~how:`Parallel ~f:(fun close ->
+             Monitor.try_with_or_error ~rest:`Log close)
+         in
+         Or_error.combine_errors_unit results |> ok_exn;
+         return ()))
+  ;;
+
+  let add_shutdown_hook ~callback ~until =
+    force register_close_at_shutdown_handler;
+    let elt = Bag.add callbacks_at_shutdown callback in
+    upon until (fun () -> Bag.remove callbacks_at_shutdown elt)
+  ;;
+
+  let live_callbacks () = Bag.length callbacks_at_shutdown
+end
+
 module Helpers = struct
   module Error_pattern_helpers = struct
     let tag_callsite here error =
@@ -159,6 +192,12 @@ module Private = struct
   let unregister_blocking_rpc = unregister_blocking_rpc
   let before_sending_response_hook_for_tests = before_sending_response_hook_for_tests
 
+  let num_shutdown_callbacks_for_tests () =
+    (* Yield to avoid a race with a client from an earlier test unregistering. *)
+    let%map () = Scheduler.yield_until_no_jobs_remain () in
+    Registry.live_callbacks ()
+  ;;
+
   module Message_type = struct
     type ('in_, 'out) t =
       | Request : ('a, 'a) t
@@ -206,6 +245,7 @@ module Private = struct
       ; notify_nvim_of_error : here:[%call_pos] -> Error.t -> unit Deferred.t
       ; subscription_manager : Subscription_manager.t
       ; close : unit -> unit Deferred.t
+      ; vcaml_internal_group_name : string
       ; vcaml_internal_group : int Set_once.t
       }
 
@@ -411,8 +451,11 @@ module Heartbeat = struct
   ;;
 end
 
+let default_timeout = Time_ns.Span.of_int_sec 10
+
 let connect
   ?(time_source = Time_source.wall_clock ())
+  ?(timeout = default_timeout)
   { Not_connected.name; async_callbacks; blocking_callbacks; on_error }
   reader
   writer
@@ -503,7 +546,13 @@ let connect
   in
   let nvim_lock = Nvim_lock.create () in
   let permission_to_run_in_background = Nvim_lock.take nvim_lock in
-  let () =
+  let vcaml_internal_group_name =
+    (* The uuid distinguishes clients that share a name. *)
+    let uuid = Uuid.to_string (Uuid_unix.create ()) in
+    [%string "vcaml_internal__%{name}__%{uuid}"]
+  in
+  let vcaml_internal_group = Set_once.create () in
+  let start_heartbeat_loop () =
     Deferred.repeat_until_finished () (fun () ->
       Heartbeat.check_for_interrupts_while_nvim_is_blocked
         ~stop:(Writer.close_started writer)
@@ -512,7 +561,6 @@ let connect
     |> Deferred.don't_wait_for
   in
   let close () =
-    let%bind () = Heartbeat.stop heartbeat in
     let%bind () =
       (* To avoid a Neovim bug in which closing the connection immediately after returning
          a response can fail the request (https://github.com/neovim/neovim/issues/24214),
@@ -522,8 +570,24 @@ let connect
          blocking callbacks that call [close], and we use [nvim_input], an api-fast RPC,
          to ensure the request is processed even in the presence of the hit-enter prompt.
       *)
-      let%tydi { name; params; witness = _ } = Nvim_internal.nvim_input ~keys:"" in
-      Msgpack_rpc.call rpc ~method_name:name ~parameters:params |> Deferred.ignore_m
+      (let%bind () = Heartbeat.stop heartbeat in
+       let () =
+         (* If we created our internal augroup, delete it. *)
+         match Set_once.get vcaml_internal_group with
+         | None -> ()
+         | Some group ->
+           let%tydi { name; params; witness = _ } =
+             Nvim_internal.nvim_del_augroup_by_id ~id:group
+           in
+           Msgpack_rpc.call rpc ~method_name:name ~parameters:params
+           |> Deferred.ignore_m
+           |> don't_wait_for
+       in
+       let%tydi { name; params; witness = _ } = Nvim_internal.nvim_input ~keys:"" in
+       Msgpack_rpc.call rpc ~method_name:name ~parameters:params |> Deferred.ignore_m)
+      (* We still want to close the transport if Neovim is unresponsive. *)
+      |> Time_source.with_timeout time_source timeout
+      |> Deferred.ignore_m
     in
     let%map () = Writer.close writer
     and () = Reader.close reader in
@@ -531,7 +595,12 @@ let connect
   in
   (* Also to avoid https://github.com/neovim/neovim/issues/24214, we ensure an orderly
      close happens on shutdown. *)
-  Shutdown.at_shutdown close;
+  let transport_closed =
+    let%map () = Writer.close_finished writer
+    and () = Reader.close_finished reader in
+    ()
+  in
+  Registry.add_shutdown_hook ~callback:close ~until:transport_closed;
   let background_request_sequencer = Throttle.Sequencer.create () in
   let notify_nvim_of_error ~(here : [%call_pos]) error =
     let error = tag_callsite here (Error.tag error ~tag:name) in
@@ -579,7 +648,8 @@ let connect
     ; notify_nvim_of_error
     ; subscription_manager = Subscription_manager.create rpc ~on_error
     ; close
-    ; vcaml_internal_group = Set_once.create ()
+    ; vcaml_internal_group_name
+    ; vcaml_internal_group
     }
   and run_in_background ~(here : [%call_pos]) f =
     don't_wait_for
@@ -745,28 +815,29 @@ let connect
   (* It's important that we not establish the connection until after we've registered the
      handlers. *)
   Msgpack_rpc.connect rpc reader writer;
-  let uuid = Uuid.to_string (Uuid_unix.create ()) in
-  let%bind.Deferred.Or_error () =
-    Nvim_internal.nvim_set_client_info
-      ~name:uuid
-      ~version:String.Map.empty
-      ~type_:"remote"
-      ~methods:String.Map.empty
-      ~attributes:String.Map.empty
-    |> t.call_nvim_api_fn Request
+  let handshake =
+    let%bind.Deferred.Or_error channel_info = channel_info t in
+    Set_once.set_exn t.channel channel_info.id;
+    nvim_set_client_info t ()
   in
-  let%bind.Deferred.Or_error channel_info = channel_info t in
-  Set_once.set_exn t.channel channel_info.id;
-  let%bind.Deferred.Or_error () = nvim_set_client_info t () in
-  let%bind.Deferred.Or_error vcaml_internal_group =
-    Nvim_internal.nvim_create_augroup
-      ~name:[%string "vcaml_internal__%{name}__%{uuid}"]
-      ~opts:String.Map.empty
-    |> t.call_nvim_api_fn Request
+  let%bind setup_result =
+    (* If Neovim is suspended it will accept our connection but never respond. *)
+    match%map Time_source.with_timeout time_source timeout handshake with
+    | `Result result -> result
+    | `Timeout ->
+      Or_error.error_s [%message "Setup handshake timed out." (timeout : Time_ns.Span.t)]
   in
-  Set_once.set_exn t.vcaml_internal_group vcaml_internal_group;
-  Ivar.fill_exn client_is_ready ();
-  Deferred.Or_error.return t
+  match setup_result with
+  | Ok () ->
+    Ivar.fill_exn client_is_ready ();
+    start_heartbeat_loop ();
+    Deferred.Or_error.return t
+  | Error error ->
+    (* Closing the reader/writer also frees the socket, ends the msgpack loop, and
+       triggers shutdown hooks. *)
+    let%map () = Writer.close writer
+    and () = Reader.close reader in
+    Error (Error.tag error ~tag:[%string "Failed to initialize VCaml client %{name}"])
 ;;
 
 (* If we have nested errors from VCaml, we extract the inner error and apply the outer

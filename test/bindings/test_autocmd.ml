@@ -86,7 +86,7 @@ let%expect_test "get, create, delete, clear" =
        ((group (9)) (count 88)) ((group (10)) (count 10)) ((group (11)) (count 3))
        ((group (12)) (count 48)) ((group (13)) (count 12))
        ((group (14)) (count 23)) ((group (15)) (count 63)) ((group (16)) (count 3))
-       ((group (17)) (count 1)) ((group (18)) (count 2)) ((group (20)) (count 1)))
+       ((group (17)) (count 1)) ((group (18)) (count 2)) ((group (19)) (count 1)))
       |}];
     let%bind () =
       Autocmd.get client ()
@@ -141,24 +141,24 @@ let%expect_test "get, create, delete, clear" =
     let%bind () = get_and_print ~events:[ WinEnter ] () in
     [%expect
       {|
-      ((id (17)) (group (21)) (group_name (MyGroup1))
+      ((id (17)) (group (20)) (group_name (MyGroup1))
        (description ("First autocmd")) (event WinEnter)
        (pattern_or_buffer (Buffer 1)) (once true) (command "echo 'Hello!'"))
       |}];
     let%bind () = get_and_print ~group:group1 () in
     [%expect
       {|
-      ((id (17)) (group (21)) (group_name (MyGroup1))
+      ((id (17)) (group (20)) (group_name (MyGroup1))
        (description ("First autocmd")) (event WinEnter)
        (pattern_or_buffer (Buffer 1)) (once true) (command "echo 'Hello!'"))
       |}];
     let%bind () = get_and_print ~group:group2 () in
     [%expect
       {|
-      ((id (19)) (group (22)) (group_name (MyGroup2))
+      ((id (19)) (group (21)) (group_name (MyGroup2))
        (description ("Third autocmd")) (event BufWinEnter)
        (pattern_or_buffer (Pattern *)) (once false) (command "echo 'BufWinEnter'"))
-      ((id (18)) (group (22)) (group_name (MyGroup2))
+      ((id (18)) (group (21)) (group_name (MyGroup2))
        (description ("Second autocmd")) (event FileType)
        (pattern_or_buffer (Pattern *.lua)) (once false)
        (command "echo 'Hello, Lua!'"))
@@ -166,7 +166,7 @@ let%expect_test "get, create, delete, clear" =
     let%bind () = get_and_print ~patterns_or_buffer:(Patterns [ "*.lua" ]) () in
     [%expect
       {|
-      ((id (18)) (group (22)) (group_name (MyGroup2))
+      ((id (18)) (group (21)) (group_name (MyGroup2))
        (description ("Second autocmd")) (event FileType)
        (pattern_or_buffer (Pattern *.lua)) (once false)
        (command "echo 'Hello, Lua!'"))
@@ -174,7 +174,7 @@ let%expect_test "get, create, delete, clear" =
     let%bind () = get_and_print ~patterns_or_buffer:(Buffer Current) () in
     [%expect
       {|
-      ((id (17)) (group (21)) (group_name (MyGroup1))
+      ((id (17)) (group (20)) (group_name (MyGroup1))
        (description ("First autocmd")) (event WinEnter)
        (pattern_or_buffer (Buffer 1)) (once true) (command "echo 'Hello!'"))
       |}];
@@ -189,11 +189,11 @@ let%expect_test "get, create, delete, clear" =
     let%bind () = get_and_print () in
     [%expect
       {|
-      ((id (18)) (group (22)) (group_name (MyGroup2))
+      ((id (18)) (group (21)) (group_name (MyGroup2))
        (description ("Second autocmd")) (event FileType)
        (pattern_or_buffer (Pattern *.lua)) (once false)
        (command "echo 'Hello, Lua!'"))
-      ((id (17)) (group (21)) (group_name (MyGroup1))
+      ((id (17)) (group (20)) (group_name (MyGroup1))
        (description ("First autocmd")) (event WinEnter)
        (pattern_or_buffer (Buffer 1)) (once true) (command "echo 'Hello!'"))
       |}];
@@ -201,7 +201,7 @@ let%expect_test "get, create, delete, clear" =
     let%bind () = get_and_print () in
     [%expect
       {|
-      ((id (17)) (group (21)) (group_name (MyGroup1))
+      ((id (17)) (group (20)) (group_name (MyGroup1))
        (description ("First autocmd")) (event WinEnter)
        (pattern_or_buffer (Buffer 1)) (once true) (command "echo 'Hello!'"))
       |}];
@@ -264,4 +264,161 @@ let%expect_test "exec" =
       ╰────────────────────────────────────────────────────────────────────────────────╯
       |}];
     return ())
+;;
+
+let print_num_internal_augroups client =
+  let%map.Deferred.Or_error augroups =
+    Nvim.call_function
+      client
+      ~name:(`Viml "getcompletion")
+      ~type_:Nvim.Func.(String @-> String @-> return (Array String))
+      "vcaml_internal__"
+      "augroup"
+  in
+  let num_internal_augroups = List.length augroups in
+  print_s [%message (num_internal_augroups : int)]
+;;
+
+(* Buffer-local RPC callbacks need an autocmd to unregister the RPC when the buffer goes
+   away, and that autocmd goes in VCaml's internal augroup. *)
+let set_buffer_local_rpc_keymap client =
+  Keymap.set
+    client
+    ~mode:Normal
+    ~scope:(`Buffer_local Current)
+    ~lhs:"a"
+    ~rhs:
+      (Ocaml_from_nvim.Callback.anon_rpc (fun ~run_in_background:_ ~client:_ ->
+         Deferred.Or_error.return ()))
+    ()
+;;
+
+let%expect_test "VCaml's internal augroup is only created when it's needed" =
+  with_client (fun client ->
+    let open Deferred.Or_error.Let_syntax in
+    let%bind () = print_num_internal_augroups client in
+    [%expect {| (num_internal_augroups 0) |}];
+    let%bind () = set_buffer_local_rpc_keymap client in
+    let%bind () = print_num_internal_augroups client in
+    [%expect {| (num_internal_augroups 1) |}];
+    return ())
+;;
+
+(* This guards against a deadlock that AIDE nearly introduced by closing over [client] in
+   [connect] and using it later to lazily create the internal augroup. *)
+let%expect_test "The internal augroup can be created from inside a blocking callback" =
+  (* We run on the wall clock rather than the default (non-advancing) test time source so
+     that if the group were created with the client that runs in the background - which
+     would hang, since this test's callback holds permission to run - the timeout below
+     and the one in [close] both fire and the test fails instead of hanging. *)
+  with_client ~time_source:(Time_source.wall_clock ()) (fun client ->
+    let open Deferred.Or_error.Let_syntax in
+    let function_name = "rpc" in
+    let () =
+      Ocaml_from_nvim.register_request_blocking
+        (Connected client)
+        ~name:function_name
+        ~type_:Ocaml_from_nvim.Blocking.(return Nil)
+        ~f:(fun ~run_in_background:_ ~client ->
+          (* The group has to be created with the client that needs it. Creating it with
+             the client that runs in the background instead would wait for permission to
+             run, which this callback holds until it returns. *)
+          set_buffer_local_rpc_keymap client)
+    in
+    let channel = Client.channel client in
+    let%bind result =
+      Nvim.call_function
+        client
+        ~name:(`Viml "rpcrequest")
+        ~type_:Nvim.Func.(Int @-> String @-> return Nil)
+        channel
+        function_name
+      |> with_timeout (Time_float.Span.of_int_sec 10)
+      |> Deferred.ok
+    in
+    print_s [%sexp (result : [ `Result of unit Or_error.t | `Timeout ])];
+    [%expect {| (Result (Ok ())) |}];
+    let%bind () =
+      match result with
+      (* Neovim is still blocked on the callback, so this query would not come back. *)
+      | `Timeout -> return ()
+      | `Result (_ : unit Or_error.t) -> print_num_internal_augroups client
+    in
+    [%expect {| (num_internal_augroups 1) |}];
+    return ())
+;;
+
+let%expect_test "[close] removes the internal augroup from Neovim" =
+  (* Neovim is embedded here, so it exits when the [with_client] client closes. We create
+     the group with a second client (attached over the socket Neovim listens on in
+     [with_client]'s temp dir) and use the embedding client to observe Neovim after that
+     second client has closed. *)
+  with_client (fun observer ->
+    let open Deferred.Or_error.Let_syntax in
+    let%bind client = socket_client "socket" in
+    let%bind () = set_buffer_local_rpc_keymap client in
+    let%bind () = print_num_internal_augroups observer in
+    [%expect {| (num_internal_augroups 1) |}];
+    (* [close] sends the deletion before the request it waits for, and this Neovim is
+       healthy and services requests in order, so it has run the deletion before it
+       answers the query below. *)
+    let%bind () = Client.close client |> Deferred.ok in
+    let%bind () = print_num_internal_augroups observer in
+    [%expect {| (num_internal_augroups 0) |}];
+    return ())
+;;
+
+(* Records the messages we send Neovim so we can see exactly which requests [close] makes.
+   [close] should only try to delete the internal augroup if it was created. *)
+let print_requests_sent_during_close ~create_internal_augroup =
+  Expect_test_helpers_async.within_temp_dir (fun () ->
+    let requests_sent = Queue.create () in
+    let wrap_connection reader writer =
+      let%map reader, writer, `Stopped_reading _, `Stopped_writing _ =
+        Msgpack_debug.Man_in_the_middle_debugger.wrap_connection_to_peer
+          { name = "Neovim"; reader; writer }
+          ~my_name:"Plugin"
+          ~f:(function
+          | `Received -> ignore
+          | `Sent ->
+            (function
+              | Msgpack.Array (Int 0 :: Int _ :: String method_name :: _)
+              | Msgpack.Array (Int 2 :: String method_name :: _) ->
+                Queue.enqueue requests_sent method_name
+              | _ -> Queue.enqueue requests_sent "unknown"))
+      in
+      reader, writer
+    in
+    let%bind working_dir = Sys.getcwd () in
+    let%bind client, nvim =
+      let client = Client.create ~name:"test-client" ~on_error:`Raise in
+      Private.attach_client
+        ~wrap_connection
+        client
+        (Embed
+           { prog = Private.neovim_path
+           ; args = [ "--headless"; "-n"; "--embed"; "--clean" ]
+           ; working_dir
+           ; env = `Extend (isolated_nvim_env_vars ~working_dir)
+           })
+      >>| ok_exn
+    in
+    let%bind () =
+      match create_internal_augroup with
+      | false -> return ()
+      | true -> set_buffer_local_rpc_keymap client >>| ok_exn
+    in
+    Queue.clear requests_sent;
+    let%bind () = Client.close client in
+    print_s [%sexp (Queue.to_list requests_sent : string list)];
+    let%bind (_ : Unix.Exit_or_signal.t) = Process.wait nvim in
+    return ())
+;;
+
+let%expect_test "[close] only deletes the internal augroup if it was created" =
+  let%bind () = print_requests_sent_during_close ~create_internal_augroup:false in
+  [%expect {| (nvim_input) |}];
+  let%bind () = print_requests_sent_during_close ~create_internal_augroup:true in
+  [%expect {| (nvim_del_augroup_by_id nvim_input) |}];
+  return ()
 ;;

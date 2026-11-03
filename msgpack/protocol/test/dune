@@ -2,4 +2,4 @@
  (name msgpack_test_lib)
  (libraries angstrom core msgpack)
  (preprocess
-  (pps ppx_jane)))
+  (pps ppx_jane -compare-require-explicit-locality)))

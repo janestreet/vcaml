@@ -1,10 +1,10 @@
 open Core
 
-module type Nvim_id = sig
+module type%template [@mode m = (local, global)] Nvim_id = sig
   type 'a phantom
   type t = private int [@@deriving sexp_of]
 
-  include Comparable.S_plain with type t := t
+  include Comparable.S_plain [@mode m] with type t := t
   include Hashable.S_plain with type t := t
   include Msgpack.Msgpackable with type t := t
 

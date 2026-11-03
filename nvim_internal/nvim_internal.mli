@@ -85,7 +85,7 @@ module Error_type : sig
     | Exception
     | Validation
     | Unknown of int
-  [@@deriving equal, sexp]
+  [@@deriving equal ~localize, sexp]
 
   val of_int : int -> t
 end

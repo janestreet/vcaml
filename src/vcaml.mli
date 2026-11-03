@@ -161,7 +161,12 @@ module Client : sig
       [Client.Not_connected.t] passed to [attach] should be discarded after this call;
       calling [attach] on it again will raise and new handlers registered with it will be
       ignored. New handlers can still be registered on the returned [Client.t]. *)
-  val attach : Not_connected.t -> 'a Connection_type.t -> 'a Deferred.Or_error.t
+  val attach
+    :  ?timeout:Time_ns.Span.t
+         (** bounds the wait for an unresponsive neovim on setup & close. default: 10s *)
+    -> Not_connected.t
+    -> 'a Connection_type.t
+    -> 'a Deferred.Or_error.t
 
   (** Close the client and release the underlying file descriptors. Can be called safely
       multiple times. Note that clients provided to RPC handlers and to [block_nvim] share
@@ -192,11 +197,13 @@ module Private : sig
     :  ?wrap_connection:(Reader.t -> Writer.t -> (Reader.t * Writer.t) Deferred.t)
     -> ?stdio_override:Reader.t * Writer.t
     -> ?time_source:Time_source.t
+    -> ?timeout:Time_ns.Span.t
     -> Client.Not_connected.t
     -> 'a Client.Connection_type.t
     -> 'a Deferred.Or_error.t
 
   val notify_nvim_of_error : _ Client.t -> here:[%call_pos] -> Error.t -> unit Deferred.t
   val before_sending_response_hook_for_tests : (unit -> unit Deferred.t) option ref
+  val num_shutdown_callbacks_for_tests : unit -> int Deferred.t
 end
 [@@alert vcaml_private "This module is for internal VCaml use."]
