@@ -2,5 +2,6 @@
  (name msgpack)
  (public_name vcaml.msgpack)
  (libraries angstrom core faraday)
+ (inline_tests)
  (preprocess
   (pps ppx_jane -compare-require-explicit-locality)))

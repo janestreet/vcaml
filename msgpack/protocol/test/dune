@@ -1,5 +1,6 @@
 (library
  (name msgpack_test_lib)
  (libraries angstrom core msgpack)
+ (inline_tests)
  (preprocess
   (pps ppx_jane -compare-require-explicit-locality)))
