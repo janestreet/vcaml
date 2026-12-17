@@ -4,5 +4,6 @@
  (libraries angstrom angstrom-async async async.async_quickcheck
    textutils.console core core_unix core_unix.filename_unix jsonaf
    jsonaf.kernel man_in_the_middle_debugger msgpack)
+ (inline_tests)
  (preprocess
   (pps ppx_jane)))
