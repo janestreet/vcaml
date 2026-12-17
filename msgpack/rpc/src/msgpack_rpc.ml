@@ -74,11 +74,11 @@ let event_loop t =
   let handle_message msg =
     match msg with
     | Msgpack.Array [ Int 1; Int msgid; Nil; result ] ->
-      (match Hashtbl.find t.pending_requests msgid with
+      (match Hashtbl.find_and_remove t.pending_requests msgid with
        | None -> t.on_error (Response_for_unknown_request msg)
        | Some box -> Ivar.fill_exn box (Ok result))
     | Array [ Int 1; Int msgid; err; Nil ] ->
-      (match Hashtbl.find t.pending_requests msgid with
+      (match Hashtbl.find_and_remove t.pending_requests msgid with
        | None -> t.on_error (Response_for_unknown_request msg)
        | Some box -> Ivar.fill_exn box (Error err))
     | Array [ Int 2; String method_name; Array params ] ->
