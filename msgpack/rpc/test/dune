@@ -1,0 +1,7 @@
+(library
+ (name msgpack_rpc_test_lib)
+ (libraries angstrom-async async async.async_quickcheck core msgpack
+   msgpack_rpc)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane)))
