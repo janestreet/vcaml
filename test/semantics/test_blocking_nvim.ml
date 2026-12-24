@@ -1100,3 +1100,104 @@ let%expect_test "Quickcheck tests of running specifications" =
   [%expect {| |}];
   return ()
 ;;
+
+(* Blocking calls that overlap while VCaml heartbeats Neovim. Neovim runs timers during a
+   heartbeat's [:sleep], and a timer can make another blocking call. *)
+module Overlapping_calls = struct
+  module Via = struct
+    (* How a call's handler gets Neovim to make the next call. *)
+    type t =
+      | Function (* in a request from the handler, which awaits it *)
+      | Timer of (int[@quickcheck.generator Int.gen_uniform_incl 0 30])
+    [@@deriving quickcheck, sexp_of]
+  end
+
+  type t =
+    { hold_ms : (int[@quickcheck.generator Int.gen_uniform_incl 0 30])
+    ; nested : (Via.t * t) list
+    }
+  [@@deriving quickcheck, sexp_of]
+
+  let rec size t = 1 + List.sum (module Int) t.nested ~f:(fun (_, t) -> size t)
+
+  (* Makes the calls and returns how many of them returned to Neovim. *)
+  let run ?time_source t =
+    with_client ?time_source (fun client ->
+      let open Deferred.Or_error.Let_syntax in
+      let channel = Client.channel client in
+      let plan = Queue.create () in
+      let call client t ~after_ms =
+        Queue.enqueue plan t;
+        Nvim.call_function
+          client
+          ~name:(`Lua "overlapping_call")
+          ~type_:Nvim.Func.(Int @-> Int @-> Int @-> return Nil)
+          channel
+          (Queue.length plan - 1)
+          after_ms
+      in
+      Ocaml_from_nvim.register_request_blocking
+        (Connected client)
+        ~name:"call"
+        ~type_:Ocaml_from_nvim.Blocking.(Int @-> return Nil)
+        ~f:(fun ~run_in_background:_ ~client id ->
+          let { hold_ms; nested } = Queue.get plan id in
+          let%bind () =
+            Deferred.Or_error.List.iter nested ~how:`Sequential ~f:(fun (via, t) ->
+              match (via : Via.t) with
+              | Function -> call client t ~after_ms:(-1)
+              | Timer after_ms -> call client t ~after_ms)
+          in
+          Clock_ns.after (Time_ns.Span.of_int_ms hold_ms) |> Deferred.ok);
+      let%bind () =
+        Nvim.exec_lua
+          client
+          {|
+          returned = 0
+          function overlapping_call(channel, id, after_ms)
+            local function call()
+              vim.rpcrequest(channel, "call", id)
+              returned = returned + 1
+            end
+            if after_ms < 0 then call() else vim.fn.timer_start(after_ms, call) end
+          end
+          function calls_returned(expected)
+            vim.wait(2000, function() return returned == expected end)
+            return returned
+          end
+          |}
+      in
+      let result =
+        let%bind () = call client t ~after_ms:(-1) in
+        Nvim.call_function
+          client
+          ~name:(`Lua "calls_returned")
+          ~type_:Nvim.Func.(Int @-> return Int)
+          (size t)
+      in
+      match%bind.Deferred with_timeout (Time_float.Span.of_int_sec 5) result with
+      | `Result result -> Deferred.return result
+      | `Timeout -> Deferred.Or_error.error_string "Timed out!")
+  ;;
+end
+
+let%expect_test "∀ overlapping calls. every call returns" =
+  let nested via =
+    { Overlapping_calls.hold_ms = 30; nested = [ via, { hold_ms = 0; nested = [] } ] }
+  in
+  let%bind () =
+    Async_quickcheck.async_test
+      ~trials:30
+      ~sizes:(Sequence.cycle_list_exn [ 1; 2; 4; 6 ])
+      ~sexp_of:[%sexp_of: Overlapping_calls.t]
+      ~examples:[ nested (Timer 5); nested Function ]
+      [%quickcheck.generator: Overlapping_calls.t]
+      ~f:(fun t ->
+        let%map returned =
+          Overlapping_calls.run ~time_source:(Time_source.wall_clock ()) t
+        in
+        [%test_result: int] returned ~expect:(Overlapping_calls.size t))
+  in
+  [%expect {| |}];
+  return ()
+;;

@@ -116,6 +116,7 @@ let%expect_test "Keyboard interrupt aborts simple RPC request" =
 let on_keyboard_interrupt_abort_rpcrequest_and_notify_callback
   ?verbose
   ?(timeout = Time_float.Span.of_int_sec test_timeout_secs)
+  ?(before_interrupts = fun (_ : [ `blocking ] Client.t) -> Deferred.Or_error.return ())
   ~time_source
   f
   =
@@ -133,6 +134,7 @@ let on_keyboard_interrupt_abort_rpcrequest_and_notify_callback
     let rpc_result =
       let%bind rpc_result =
         block_nvim client ~f:(fun client ->
+          let%bind.Deferred.Or_error () = before_interrupts client in
           let (_ : unit Deferred.t) = interrupt_every_second () in
           f client)
       in
@@ -198,6 +200,44 @@ let%expect_test "Keyboard interrupt learned by heartbeating aborts [rpcrequest]"
       ~verbose:false
       ~timeout:(Time_float.Span.of_sec 5.0)
       ~time_source:(Some (Time_source.wall_clock ()))
+      (fun _ -> Deferred.never () |> Deferred.ok)
+  in
+  [%expect
+    {|
+    (rpc_result
+     (Result
+      (Error
+       (("Vim returned error" "Keyboard interrupt" (error_type Exception))
+        (("Called from"
+          lib/vcaml/test/semantics/test_keyboard_interrupts.ml:LINE:COL))))))
+    ("nvim exited" (exit_or_signal (Ok ())))
+    |}];
+  Dynamic.set_root Backtrace.elide false;
+  return ()
+;;
+
+let%expect_test
+    "Keyboard interrupt learned by heartbeating aborts [rpcrequest] after a nested one \
+     returned"
+  =
+  Dynamic.set_root Backtrace.elide true;
+  let%bind () =
+    on_keyboard_interrupt_abort_rpcrequest_and_notify_callback
+      ~verbose:false
+      ~timeout:(Time_float.Span.of_sec 5.0)
+      ~time_source:(Some (Time_source.wall_clock ()))
+      ~before_interrupts:(fun client ->
+        Ocaml_from_nvim.register_request_blocking
+          (Connected client)
+          ~name:"nested"
+          ~type_:Ocaml_from_nvim.Blocking.(return Nil)
+          ~f:(fun ~run_in_background:_ ~client:_ -> Deferred.Or_error.return ());
+        Nvim.call_function
+          client
+          ~name:(`Viml "rpcrequest")
+          ~type_:Nvim.Func.(Int @-> String @-> return Nil)
+          (Client.channel client)
+          "nested")
       (fun _ -> Deferred.never () |> Deferred.ok)
   in
   [%expect
