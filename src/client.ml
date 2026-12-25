@@ -15,6 +15,7 @@ open Import0
 
 let nvim_error_event = "nvim_error_event"
 let unregister_blocking_rpc = "unregister_blocking_rpc"
+let heartbeat_started = "vcaml_heartbeat_started"
 let before_sending_response_hook_for_tests = ref None
 
 module Registry : sig
@@ -158,7 +159,10 @@ module Helpers = struct
 
   let registered_methods ~rpc =
     let subscribed_events =
-      nvim_error_event :: unregister_blocking_rpc :: Subscription_manager.events
+      nvim_error_event
+      :: unregister_blocking_rpc
+      :: heartbeat_started
+      :: Subscription_manager.events
     in
     let async_methods =
       Msgpack_rpc.Expert.registered_notification_handlers rpc
@@ -380,20 +384,23 @@ module Heartbeat = struct
      Since https://github.com/neovim/neovim/pull/31600, neovim only notifies plugins of a
      keyboard interrupt if it happens while neovim was processing a request from the
      plugin. We therefore try to ensure that while neovim is blocked we always have a
-     request open instructing it to sleep. *)
+     request open instructing it to sleep. See [Heartbeat_state] for how that interacts
+     with nested calls. *)
 
   type t =
-    { mutable should_heartbeat : bool
-    ; during_heartbeat : unit Mvar.Read_write.t
+    { mutable state : Heartbeat_state.t
+    ; sleep_completed : (unit, read_write) Bvar.t
+    ; channel : int Set_once.t
     ; interval : Time_ns.Span.t
     ; keyboard_interrupts : (unit, read_write) Bvar.t
     ; rpc : Msgpack_rpc.t
     ; time_source : Time_source.t
     }
 
-  let create ~interval ~keyboard_interrupts ~rpc ~time_source =
-    { should_heartbeat = false
-    ; during_heartbeat = Mvar.create ()
+  let create ~channel ~interval ~keyboard_interrupts ~rpc ~time_source =
+    { state = Heartbeat_state.empty
+    ; sleep_completed = Bvar.create ()
+    ; channel
     ; interval
     ; keyboard_interrupts
     ; rpc
@@ -401,62 +408,89 @@ module Heartbeat = struct
     }
   ;;
 
-  (* Turns on heartbeats so that next time [check_for_interrupts_while_nvim_is_blocked] is
-     called, we start instructing neovim to sleep. *)
-  let start t = t.should_heartbeat <- true
+  let update t f = t.state <- f t.state
 
-  (* Turns off heartbeats and waits until the currently-active sleep (if any) completes. *)
-  let stop t =
-    t.should_heartbeat <- false;
-    match Mvar.peek t.during_heartbeat with
-    | Some () -> Mvar.taken t.during_heartbeat
-    | None -> return ()
+  let update' t f =
+    let state, id = f t.state in
+    t.state <- state;
+    id
+  ;;
+
+  (* This must run synchronously upon receiving the call, to preserve message order. *)
+  let call_received t = update' t Heartbeat_state.call_received
+  let call_returned t call = update t (Fn.flip Heartbeat_state.call_returned call)
+  let sleep_started t sleep = update t (Fn.flip Heartbeat_state.sleep_started sleep)
+
+  let rec wait_while t condition =
+    match condition t.state with
+    | false -> return ()
+    | true ->
+      let%bind () = Bvar.wait t.sleep_completed in
+      wait_while t condition
+  ;;
+
+  (* Turns off the call's heartbeats and waits until the sleeps above it complete. *)
+  let stop t call =
+    update t (Fn.flip Heartbeat_state.stop_heartbeats call);
+    wait_while t (Fn.flip Heartbeat_state.must_await_sleep call)
+  ;;
+
+  (* Like [stop] for every call. We may be running inside the innermost one. *)
+  let stop_all t =
+    update t Heartbeat_state.stop_all_heartbeats;
+    wait_while t Heartbeat_state.innermost_must_await_sleep
   ;;
 
   (* Instructs neovim to sleep. If the request sends back a keyboard interrupt, we
      broadcast on the [keyboard_interrupts] bvar and turn off subsequent heartbeats. *)
   let sleep_and_listen_for_interrupts t =
-    let%bind () = Mvar.put t.during_heartbeat () in
+    let sleep = update' t Heartbeat_state.sleep_sent in
     let sleep_ms = Time_ns.Span.to_int_ms t.interval in
     let { Nvim_internal.Api_result.name; params; witness = _ } =
-      let cmd =
-        String.Map.of_alist_exn
-          Msgpack.
-            [ "cmd", String "sleep"
-            ; "args", Array [ String [%string "%{sleep_ms#Int}m"] ]
-            ]
-      in
-      let opts = String.Map.empty in
-      Nvim_internal.nvim_cmd ~cmd ~opts
+      Nvim_internal.nvim_exec_lua
+        ~code:
+          {|
+          local channel, started, id, duration = ...
+          vim.rpcnotify(channel, started, id)
+          vim.api.nvim_cmd({ cmd = "sleep", args = { duration } }, {})
+          |}
+        ~args:
+          [ Int (Set_once.get_exn t.channel)
+          ; String heartbeat_started
+          ; Int (Heartbeat_state.Sleep.to_int sleep)
+          ; String [%string "%{sleep_ms#Int}m"]
+          ]
     in
-    let%bind interrupted =
+    let%map interrupted =
       match%map Msgpack_rpc.call t.rpc ~method_name:name ~parameters:params with
-      | Error _ -> false
-      | Ok result ->
-        (match result with
-         | Ok response ->
-           nvim_response_has_keyboard_interrupt
-             ~api_method:"nvim_cmd"
-             ~name
-             ~params
-             ~response
-             ()
-         | Error e -> is_keyboard_interrupt_error e)
+      | Error _ | Ok (Ok _) -> false
+      | Ok (Error e) -> is_keyboard_interrupt_error e
     in
     if interrupted
     then (
-      t.should_heartbeat <- false;
+      update t Heartbeat_state.stop_all_heartbeats;
       Bvar.broadcast t.keyboard_interrupts ());
-    Mvar.take t.during_heartbeat
+    update t (Fn.flip Heartbeat_state.sleep_completed sleep);
+    Bvar.broadcast t.sleep_completed ()
   ;;
 
-  let check_for_interrupts_while_nvim_is_blocked ~stop t =
-    let%map () =
-      match t.should_heartbeat with
-      | false -> Time_source.after t.time_source t.interval
-      | true -> sleep_and_listen_for_interrupts t
+  (* Heartbeats until [stop], except while a nested call is open: that one has its own. *)
+  let start t call ~closed =
+    update t (Fn.flip Heartbeat_state.start_heartbeats call);
+    let rec loop () =
+      match
+        Heartbeat_state.next_heartbeat t.state call, Deferred.is_determined closed
+      with
+      | `Never, _ | _, true -> return ()
+      | `Now, false ->
+        let%bind () = sleep_and_listen_for_interrupts t in
+        loop ()
+      | `Later, false -> wait ()
+    and wait () =
+      let%bind () = Time_source.after t.time_source t.interval in
+      loop ()
     in
-    if Deferred.is_determined stop then `Finished () else `Repeat ()
+    don't_wait_for (wait ())
   ;;
 end
 
@@ -474,9 +508,10 @@ let connect
     Msgpack_rpc.create ~on_error:(fun error ->
       on_error (Vcaml_error.Msgpack_rpc_error error))
   in
+  let channel = Set_once.create () in
   let heartbeat =
     let interval = Time_ns.Span.(of_int_ms 10) in
-    Heartbeat.create ~interval ~keyboard_interrupts ~rpc ~time_source
+    Heartbeat.create ~channel ~interval ~keyboard_interrupts ~rpc ~time_source
   in
   let rec call_nvim_api_fn_unthrottled
     : type a b.
@@ -561,14 +596,6 @@ let connect
     [%string "vcaml_internal__%{name}__%{uuid}"]
   in
   let vcaml_internal_group = Set_once.create () in
-  let start_heartbeat_loop () =
-    Deferred.repeat_until_finished () (fun () ->
-      Heartbeat.check_for_interrupts_while_nvim_is_blocked
-        ~stop:(Writer.close_started writer)
-        heartbeat)
-    |> Deferred.ignore_m
-    |> Deferred.don't_wait_for
-  in
   let close () =
     let%bind () =
       (* To avoid a Neovim bug in which closing the connection immediately after returning
@@ -579,7 +606,7 @@ let connect
          blocking callbacks that call [close], and we use [nvim_input], an api-fast RPC,
          to ensure the request is processed even in the presence of the hit-enter prompt.
       *)
-      (let%bind () = Heartbeat.stop heartbeat in
+      (let%bind () = Heartbeat.stop_all heartbeat in
        let () =
          (* If we created our internal augroup, delete it. *)
          match Set_once.get vcaml_internal_group with
@@ -634,7 +661,7 @@ let connect
   let client_is_ready = Ivar.create () in
   let called_blocking_rpc = Bvar.create () in
   let rec t =
-    { channel = Set_once.create ()
+    { channel
     ; name
     ; register_request_async
     ; register_request_blocking
@@ -686,8 +713,11 @@ let connect
     Msgpack_rpc.register_request_handler
       rpc
       ~name
-      ~on_response_sent:(fun permission -> Nvim_lock.expire nvim_lock permission)
+      ~on_response_sent:(fun (permission, heartbeat_call) ->
+        Heartbeat.call_returned heartbeat heartbeat_call;
+        Nvim_lock.expire nvim_lock permission)
       ~f:(fun args ->
+        let heartbeat_call = Heartbeat.call_received heartbeat in
         let%bind () = Ivar.read client_is_ready in
         let request_sequencer = Throttle.Sequencer.create () in
         Bvar.broadcast called_blocking_rpc ();
@@ -742,7 +772,7 @@ let connect
           in
           let t = { t with call_nvim_api_fn } in
           let%bind () = flush_neovim_event_queue [%here] ~permission_to_run in
-          Heartbeat.start heartbeat;
+          Heartbeat.start heartbeat heartbeat_call ~closed:(Writer.close_started writer);
           try_with ~here (fun () -> f ~run_in_background t args)
         in
         (* In the case of a keyboard interrupt we want to return an [Ok] result instead of
@@ -774,7 +804,7 @@ let connect
             ]
           |> Deferred.join
         in
-        let%bind () = Heartbeat.stop heartbeat in
+        let%bind () = Heartbeat.stop heartbeat heartbeat_call in
         let permission_to_run =
           Nvim_lock.expire_other_users nvim_lock permission_to_run
         in
@@ -784,10 +814,10 @@ let connect
            to returning the response. *)
         let%bind () = flush_neovim_event_queue [%here] ~permission_to_run in
         match !before_sending_response_hook_for_tests with
-        | None -> return (response, permission_to_run)
+        | None -> return (response, (permission_to_run, heartbeat_call))
         | Some f ->
           let%map () = f () in
-          response, permission_to_run)
+          response, (permission_to_run, heartbeat_call))
     |> synchronous_rpcs_must_be_unique ~name
   and unregister_request_blocking ~name =
     Msgpack_rpc.Expert.unregister_request_handler rpc ~name
@@ -812,6 +842,16 @@ let connect
     Msgpack_rpc.register_notification_handler rpc ~name:method_name ~f:(fun params ->
       match params with
       | [ String name ] -> unregister_request_blocking ~name
+      | _ -> ())
+    |> function
+    | `Ok -> ()
+    | `Duplicate -> failwithf "BUG: Already registered %s handler" method_name ()
+  in
+  let () =
+    let method_name = heartbeat_started in
+    Msgpack_rpc.register_notification_handler rpc ~name:method_name ~f:(fun params ->
+      match params with
+      | [ Int id ] -> Heartbeat.sleep_started heartbeat (Heartbeat_state.Sleep.of_int id)
       | _ -> ())
     |> function
     | `Ok -> ()
@@ -844,7 +884,6 @@ let connect
   match setup_result with
   | Ok () ->
     Ivar.fill_exn client_is_ready ();
-    start_heartbeat_loop ();
     Deferred.Or_error.return t
   | Error error ->
     (* Closing the reader/writer also frees the socket, ends the msgpack loop, and
