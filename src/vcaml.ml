@@ -155,6 +155,7 @@ end
 
 module Private = struct
   module Nvim_internal = Nvim_internal
+  module Heartbeat_state = Heartbeat_state
   module Nvim_lock = Nvim_lock
   module Source_code_position = Source_code_position
 

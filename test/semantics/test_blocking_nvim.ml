@@ -1201,3 +1201,76 @@ let%expect_test "∀ overlapping calls. every call returns" =
   [%expect {| |}];
   return ()
 ;;
+
+(* The plugin has Neovim call [inner] and sends a heartbeat before it hears of that call,
+   so the heartbeat's [:sleep] runs on top of [inner]. A timer then calls [late] during
+   that [:sleep]. If [inner]'s response arrives before [late]'s, it is out of order and
+   Neovim closes the connection. *)
+let%expect_test "A call awaits a heartbeat that Neovim runs on top of it" =
+  let round () =
+    let time_source = Time_source.create ~now:Time_ns.epoch () in
+    with_client ~time_source:(Time_source.read_only time_source) (fun client ->
+      let open Deferred.Or_error.Let_syntax in
+      let register name f =
+        Ocaml_from_nvim.register_request_blocking
+          (Connected client)
+          ~name
+          ~type_:Ocaml_from_nvim.Blocking.(return Nil)
+          ~f:(fun ~run_in_background:_ ~client -> f client)
+      in
+      let call client name =
+        Nvim.call_function
+          client
+          ~name:(`Lua "call")
+          ~type_:Nvim.Func.(Int @-> String @-> return Nil)
+          (Client.channel client)
+          name
+      in
+      register "outer" (fun client ->
+        let inner = call client "inner" in
+        let%bind () = Scheduler.yield () |> Deferred.ok in
+        let%bind () =
+          Time_source.advance_by_alarms_by time_source (Time_ns.Span.of_int_ms 10)
+          |> Deferred.ok
+        in
+        inner);
+      register "inner" (fun _ -> return ());
+      register "late" (fun _ -> Clock_ns.after (Time_ns.Span.of_int_ms 10) |> Deferred.ok);
+      let%bind () =
+        Nvim.exec_lua
+          client
+          {|
+          function call(channel, name)
+            if name == "inner" then
+              vim.fn.timer_start(2, function() vim.rpcrequest(channel, "late") end)
+            end
+            vim.rpcrequest(channel, name)
+          end
+          |}
+      in
+      let result =
+        let%bind () = call client "outer" in
+        Nvim.get_current_buf client >>| (ignore : Buffer.t -> unit)
+      in
+      match%bind.Deferred with_timeout (Time_float.Span.of_int_sec 5) result with
+      | `Result result -> Deferred.return result
+      | `Timeout ->
+        (* Closing the client times out on [time_source]. *)
+        don't_wait_for
+          (let%bind.Deferred () = Clock_ns.after Time_ns.Span.second in
+           Time_source.advance_by_alarms_by time_source (Time_ns.Span.of_int_sec 20));
+        Deferred.Or_error.error_string "Timed out!")
+  in
+  (* Widen the window between deciding to respond and responding. *)
+  Private.before_sending_response_hook_for_tests
+  := Some (fun () -> Clock_ns.after (Time_ns.Span.of_int_ms 5));
+  let%bind () =
+    Monitor.protect
+      (fun () -> Deferred.for_ 1 ~to_:20 ~do_:(fun _ -> round ()))
+      ~finally:(fun () ->
+        Private.before_sending_response_hook_for_tests := None;
+        return ())
+  in
+  [%expect {| |}];
+  return ()
+;;
